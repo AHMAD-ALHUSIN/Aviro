@@ -19,10 +19,10 @@ requirements = python3==3.11.9,hostpython3==3.11.9,kivy==2.2.1,pillow,yt-dlp,cer
 orientation = portrait
 fullscreen = 0
 
-android.permissions = INTERNET, WRITE_EXTERNAL_STORAGE, READ_EXTERNAL_STORAGE, FOREGROUND_SERVICE, FOREGROUND_SERVICE_DATA_SYNC, POST_NOTIFICATIONS, WAKE_LOCK, READ_MEDIA_VIDEO, READ_MEDIA_AUDIO, REQUEST_INSTALL_PACKAGES
+android.permissions = INTERNET, FOREGROUND_SERVICE, FOREGROUND_SERVICE_DATA_SYNC, POST_NOTIFICATIONS, WAKE_LOCK, REQUEST_INSTALL_PACKAGES
 
 android.api = 34
-android.minapi = 21
+android.minapi = 30
 
 android.accept_sdk_license = True
 android.build_tools_version = 34.0.0
@@ -36,11 +36,9 @@ android.release_artifact = apk
 android.debug_artifact = apk
 
 # خدمة التنزيل (تعمل كـ Foreground Service)
-services = downloader:service.py:foreground
-android.foreground_service_types = dataSync
+services = downloader:service.py:foreground:foregroundServiceType=dataSync
 
 android.add_src = java
-android.gradle_dependencies = androidx.media3:media3-transformer:1.3.0, androidx.media3:media3-common:1.3.0
 android.enable_androidx = True
 
 icon.adaptive_foreground.filename = %(source.dir)s/icon_fg.png
