@@ -2,12 +2,12 @@ name: Build APK
 
 on:
   push:
-    branches: [ "main" ]
+    branches: ['**']
   workflow_dispatch:
   schedule:
     - cron: '0 3 1 * *'
 permissions:
-  contents: write   # لازم لإنشاء GitHub Release
+  contents: read
 
 concurrency:
   group: build-${{ github.ref }}
@@ -15,6 +15,9 @@ concurrency:
 
 jobs:
   build:
+    if: github.ref == 'refs/heads/main'
+    permissions:
+      contents: write
     runs-on: ubuntu-22.04
     timeout-minutes: 90
 
@@ -107,15 +110,12 @@ jobs:
           # نسخة باسم ثابت للتحميل / التحديث
           cp "$APK" bin/Aviro.apk
 
-      - name: Check class inside APK
-        if: always()
+      - name: Verify Android 11 minimum and ARM64-only APK
         run: |
-          [ -f bin/Aviro.apk ] || exit 0
-          mkdir -p apk_out
-          unzip -o bin/Aviro.apk 'classes*.dex' -d apk_out || true
-          for f in apk_out/classes*.dex; do
-            strings "$f" | grep -q "Lorg/myapp/MediaMerger;" && echo "MediaMerger FOUND in $f"
-          done || true
+          aapt=$(find "$ANDROID_HOME/build-tools" -name aapt -type f | sort -V | tail -1)
+          "$aapt" dump badging bin/Aviro.apk > "$RUNNER_TEMP/aviro-badging.txt"
+          grep -Fx "sdkVersion:'30'" "$RUNNER_TEMP/aviro-badging.txt"
+          grep -Ex "native-code: *'arm64-v8a' *" "$RUNNER_TEMP/aviro-badging.txt"
 
       - name: Upload build log
         if: always()
@@ -144,3 +144,66 @@ jobs:
       - name: Remove keystore
         if: always()
         run: rm -f "$RUNNER_TEMP/aviro.keystore"
+
+  preview:
+    name: Build preview APK
+    if: github.ref_type == 'branch' && github.ref != 'refs/heads/main' && github.event_name != 'schedule'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential libtool autoconf automake pkg-config libffi-dev libssl-dev gettext cmake zip unzip openjdk-17-jdk
+          python -m pip install "cython>=0.29.36,<3" buildozer
+
+      - name: Restore preview build tools
+        uses: actions/cache@v4
+        with:
+          path: ~/.buildozer
+          key: buildozer-preview-${{ runner.os }}-${{ hashFiles('buildozer.spec') }}
+
+      - name: Configure preview application
+        run: |
+          sed -i -E 's/^package\.name = .*/package.name = aviropreview/; s/^title = .*/title = Aviro Preview/; s/^android\.numeric_version = .*/android.numeric_version = '"$GITHUB_RUN_NUMBER"'/' buildozer.spec
+          printf 'BUILD_NUMBER = None\nIPC_PORT_OFFSET = 10\n' > build_info.py
+
+      - name: Build preview APK
+        env:
+          JAVA_HOME: /usr/lib/jvm/java-17-openjdk-amd64
+        run: |
+          set -o pipefail
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || test "${PIPESTATUS[1]}" -eq 0
+          buildozer -v android debug 2>&1 | tee build.log
+          shopt -s nullglob
+          apks=(bin/*-debug.apk)
+          test "${#apks[@]}" -eq 1
+          cp "${apks[0]}" bin/Aviro-Preview.apk
+
+      - name: Verify Android 11 minimum and ARM64-only APK
+        run: |
+          aapt=$(find "$ANDROID_HOME/build-tools" -name aapt -type f | sort -V | tail -1)
+          "$aapt" dump badging bin/Aviro-Preview.apk > "$RUNNER_TEMP/aviro-badging.txt"
+          grep -Fx "sdkVersion:'30'" "$RUNNER_TEMP/aviro-badging.txt"
+          grep -Ex "native-code: *'arm64-v8a' *" "$RUNNER_TEMP/aviro-badging.txt"
+
+      - name: Upload preview APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: Aviro-Preview-${{ github.run_number }}
+          path: bin/Aviro-Preview.apk
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload preview build log
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: preview-build-log-${{ github.run_number }}
+          path: build.log
