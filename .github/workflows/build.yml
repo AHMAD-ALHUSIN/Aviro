@@ -94,3 +94,130 @@ jobs:
 
       - name: Build signed release APK
         env:
+          JAVA_HOME: /usr/lib/jvm/java-17-openjdk-amd64
+          ANDROID_NDK_HOME: ""
+          ANDROID_NDK_ROOT: ""
+          P4A_RELEASE_KEYSTORE: ${{ runner.temp }}/aviro.keystore
+          P4A_RELEASE_KEYSTORE_PASSWD: ${{ secrets.KEYSTORE_PASS }}
+          P4A_RELEASE_KEYALIAS: ${{ secrets.KEY_ALIAS }}
+          P4A_RELEASE_KEYALIAS_PASSWD: ${{ secrets.KEY_PASS }}
+        run: |
+          set -o pipefail
+          buildozer -v android release 2>&1 | tee build.log
+
+      - name: Verify APK signature
+        run: |
+          ls -lh bin/
+          APK=$(ls bin/*release*.apk 2>/dev/null | head -1)
+          if [ -z "$APK" ]; then
+            echo "::error::No release APK found in bin/"
+            exit 1
+          fi
+          APKSIGNER="$AVIRO_BUILD_TOOLS/apksigner"
+          if [ -z "$APKSIGNER" ]; then
+            echo "::error::apksigner not found"
+            exit 1
+          fi
+          echo "APK: $APK"
+          "$APKSIGNER" verify --verbose --print-certs "$APK" | head -15
+          # نسخة باسم ثابت للتحميل / التحديث
+          cp "$APK" bin/Aviro.apk
+
+      - name: Verify Android 11 minimum and ARM64-only APK
+        run: |
+          aapt="$AVIRO_BUILD_TOOLS/aapt"
+          "$aapt" dump badging bin/Aviro.apk > "$RUNNER_TEMP/aviro-badging.txt"
+          grep -Fx "sdkVersion:'30'" "$RUNNER_TEMP/aviro-badging.txt"
+          grep -Ex "native-code: *'arm64-v8a' *" "$RUNNER_TEMP/aviro-badging.txt"
+
+      - name: Upload build log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: build.log
+
+      - name: Upload APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: YTDownloader-APK
+          path: bin/Aviro.apk
+
+      # ---------- نشر Release (يستخدمه التطبيق للتحقق من وجود تحديث) ----------
+      - name: Publish GitHub Release
+        if: github.ref == 'refs/heads/main'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ github.run_number }}
+          name: Aviro build ${{ github.run_number }}
+          files: bin/Aviro.apk
+          fail_on_unmatched_files: true
+          make_latest: true
+
+      - name: Remove keystore
+        if: always()
+        run: rm -f "$RUNNER_TEMP/aviro.keystore"
+
+  preview:
+    name: Build preview APK
+    if: github.ref_type == 'branch' && github.ref != 'refs/heads/main' && github.event_name != 'schedule'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential libtool autoconf automake pkg-config libffi-dev libssl-dev gettext cmake zip unzip openjdk-17-jdk
+          python -m pip install "cython>=0.29.36,<3" buildozer
+
+      - name: Restore preview build tools
+        uses: actions/cache@v4
+        with:
+          path: ~/.buildozer
+          key: buildozer-preview-${{ runner.os }}-${{ hashFiles('buildozer.spec') }}
+
+      - *prepare_android_sdk
+
+      - name: Configure preview application
+        run: |
+          sed -i -E 's/^package\.name = .*/package.name = aviropreview/; s/^title = .*/title = Aviro Preview/; s/^android\.numeric_version = .*/android.numeric_version = '"$GITHUB_RUN_NUMBER"'/' buildozer.spec
+          printf 'BUILD_NUMBER = None\nIPC_PORT_OFFSET = 10\n' > build_info.py
+
+      - name: Build preview APK
+        env:
+          JAVA_HOME: /usr/lib/jvm/java-17-openjdk-amd64
+        run: |
+          set -o pipefail
+          buildozer -v android debug 2>&1 | tee build.log
+          shopt -s nullglob
+          apks=(bin/*-debug.apk)
+          test "${#apks[@]}" -eq 1
+          cp "${apks[0]}" bin/Aviro-Preview.apk
+
+      - name: Verify Android 11 minimum and ARM64-only APK
+        run: |
+          aapt="$AVIRO_BUILD_TOOLS/aapt"
+          "$aapt" dump badging bin/Aviro-Preview.apk > "$RUNNER_TEMP/aviro-badging.txt"
+          grep -Fx "sdkVersion:'30'" "$RUNNER_TEMP/aviro-badging.txt"
+          grep -Ex "native-code: *'arm64-v8a' *" "$RUNNER_TEMP/aviro-badging.txt"
+
+      - name: Upload preview APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: Aviro-Preview-${{ github.run_number }}
+          path: bin/Aviro-Preview.apk
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload preview build log
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: preview-build-log-${{ github.run_number }}
+          path: build.log
