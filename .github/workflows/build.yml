@@ -40,7 +40,7 @@ jobs:
           python -m pip install --upgrade pip
           python -m pip install "cython>=0.29.36,<3" buildozer
 
-      # كاش لتسريع البناء (SDK / NDK / python-for-android)
+      # كاش لتسريع البناء (NDK / python-for-android)
       - name: Cache Buildozer global dir
         uses: actions/cache@v4
         with:
@@ -51,6 +51,8 @@ jobs:
       - &prepare_android_sdk
         name: Install stable Android SDK and verify aidl
         shell: bash
+        env:
+          JAVA_HOME: /usr/lib/jvm/java-17-openjdk-amd64
         run: |
           set -euo pipefail
           sdk="$RUNNER_TEMP/aviro-sdk"
@@ -60,9 +62,16 @@ jobs:
           "$manager" --sdk_root="$sdk" --channel=0 "cmdline-tools;latest" "platform-tools" "platforms;android-34" "build-tools;34.0.0"
           test -x "$sdk/build-tools/34.0.0/aidl"
           test -s "$sdk/platforms/android-34/android.jar"
+
           # Older Buildozer versions look for tools/bin/sdkmanager.
-          mkdir -p "$sdk/tools/bin"
-          ln -s "$sdk/cmdline-tools/latest/bin/sdkmanager" "$sdk/tools/bin/sdkmanager"
+          # نربط المجلد كاملاً (bin + lib) وليس ملف السكربت وحده.
+          rm -rf "$sdk/tools"
+          ln -sfn "$sdk/cmdline-tools/latest" "$sdk/tools"
+
+          # فحص مبكر: يفشل هنا برسالة واضحة بدل أن يفشل داخل Buildozer
+          ls -la "$sdk" "$sdk/tools/bin"
+          "$sdk/tools/bin/sdkmanager" --sdk_root="$sdk" --version
+
           sed -i "/^android.accept_sdk_license =/a android.sdk_path = $sdk\nandroid.skip_update = True" buildozer.spec
           echo "AVIRO_BUILD_TOOLS=$sdk/build-tools/34.0.0" >> "$GITHUB_ENV"
 
@@ -114,8 +123,8 @@ jobs:
             exit 1
           fi
           APKSIGNER="$AVIRO_BUILD_TOOLS/apksigner"
-          if [ -z "$APKSIGNER" ]; then
-            echo "::error::apksigner not found"
+          if [ ! -x "$APKSIGNER" ]; then
+            echo "::error::apksigner not found at $APKSIGNER"
             exit 1
           fi
           echo "APK: $APK"
@@ -192,6 +201,8 @@ jobs:
       - name: Build preview APK
         env:
           JAVA_HOME: /usr/lib/jvm/java-17-openjdk-amd64
+          ANDROID_NDK_HOME: ""
+          ANDROID_NDK_ROOT: ""
         run: |
           set -o pipefail
           buildozer -v android debug 2>&1 | tee build.log
@@ -216,8 +227,9 @@ jobs:
           retention-days: 14
 
       - name: Upload preview build log
-        if: failure()
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: preview-build-log-${{ github.run_number }}
           path: build.log
+          if-no-files-found: ignore
