@@ -2,6 +2,7 @@ import os
 import re
 import json
 import threading
+import time
 
 from kivy.app import App
 from kivy.core.window import Window
@@ -48,10 +49,14 @@ def load_yt_dlp():
     return yt_dlp
 
 # --- IPC with the download service ---
+try:
+    from build_info import IPC_PORT_OFFSET
+except ImportError:
+    IPC_PORT_OFFSET = 0
+
 HOST = '127.0.0.1'
-SERVICE_PORT = 3001   # الخدمة تستمع هنا
-APP_PORT = 3002       # التطبيق يستمع هنا
-SERVICE_CLASS = 'org.ahmad.aviro.ServiceDownloader'  # package.domain + package.name + Service + Name
+SERVICE_PORT = 3001 + IPC_PORT_OFFSET   # الخدمة تستمع هنا
+APP_PORT = 3002 + IPC_PORT_OFFSET       # التطبيق يستمع هنا
 
 # --- Update check ---
 # غيّرها إلى: اسم-حسابك/اسم-المستودع  (يجب أن يكون المستودع Public)
@@ -261,7 +266,6 @@ class AviroApp(App):
         self.ServiceCls = None
         self.PythonActivity = None
         self.service_error = None
-        self.service_ready = False
         self.pending_job = None
         self.is_downloading = False
         self._cancelling = False
@@ -346,12 +350,12 @@ class AviroApp(App):
         # قناة الاتصال مع الخدمة (OSC)
         self.osc = OSCThreadServer(encoding='utf8')
         self.osc.listen(HOST, port=APP_PORT, default=True)
-        self.osc.bind(b'/ready', self._osc_ready)
-        self.osc.bind(b'/state', self._osc_state)
-        self.osc.bind(b'/progress', self._osc_progress)
-        self.osc.bind(b'/done', self._osc_done)
-        self.osc.bind(b'/cancelled', self._osc_cancelled)
-        self.osc.bind(b'/error', self._osc_error)
+        self.osc.bind('/ready', self._osc_ready)
+        self.osc.bind('/state', self._osc_state)
+        self.osc.bind('/progress', self._osc_progress)
+        self.osc.bind('/done', self._osc_done)
+        self.osc.bind('/cancelled', self._osc_cancelled)
+        self.osc.bind('/error', self._osc_error)
         self.osc_client = OSCClient(HOST, SERVICE_PORT, encoding='utf8')
 
         if platform != 'android':
@@ -360,14 +364,15 @@ class AviroApp(App):
             # كلاسات جافا تُحمَّل في الخيط الرئيسي فقط
             from jnius import autoclass
             self.PythonActivity = autoclass('org.kivy.android.PythonActivity')
-            self.ServiceCls = autoclass(SERVICE_CLASS)
+            package = self.PythonActivity.mActivity.getPackageName()
+            self.ServiceCls = autoclass(f'{package}.ServiceDownloader')
         except Exception as e:
             self.service_error = str(e)
             self.set_status(f'Service load failed:\n{e}')
             return
 
         # إذا كانت الخدمة تعمل (تنزيل جارٍ) نستعيد الحالة
-        self.send_to_service(b'/sync', 1)
+        self.send_to_service('/sync', 1)
 
     def on_stop(self):
         try:
@@ -381,18 +386,16 @@ class AviroApp(App):
 
     def on_resume(self):
         if platform == 'android':
-            self.send_to_service(b'/sync', 1)
+            self.send_to_service('/sync', 1)
 
     def request_permissions(self):
         if platform == 'android':
             try:
-                from android.permissions import request_permissions, Permission
-                request_permissions([
-                    Permission.INTERNET,
-                    Permission.WRITE_EXTERNAL_STORAGE,
-                    Permission.READ_EXTERNAL_STORAGE,
-                    'android.permission.POST_NOTIFICATIONS',
-                ])
+                from android.permissions import request_permissions
+                from jnius import autoclass
+                sdk = autoclass('android.os.Build$VERSION').SDK_INT
+                if sdk >= 33:
+                    request_permissions(['android.permission.POST_NOTIFICATIONS'])
             except Exception:
                 pass
 
@@ -408,14 +411,13 @@ class AviroApp(App):
 
     def _osc_ready(self, *_):
         def _do(dt):
-            self.service_ready = True
             if self._ready_event:
                 self._ready_event.cancel()
                 self._ready_event = None
             if self.pending_job is not None:
                 job, self.pending_job = self.pending_job, None
                 self.set_status('Starting download...')
-                self.send_to_service(b'/download', json.dumps(job))
+                self.send_to_service('/download', json.dumps(job))
         Clock.schedule_once(_do)
 
     def _osc_state(self, busy, percent, text):
@@ -446,10 +448,15 @@ class AviroApp(App):
     def _osc_error(self, msg):
         Clock.schedule_once(lambda dt: self.finish_error(msg))
 
-    def _on_ready_timeout(self, dt):
-        if self.pending_job is not None:
+    def _poll_service(self, dt):
+        if self.pending_job is None:
+            return False
+        if time.monotonic() >= self._ready_deadline:
+            self._ready_event = None
             self.pending_job = None
-            self.finish_error('Background service did not start.\nCheck notification permission and try again.')
+            self.finish_error('The download service did not respond within 30 seconds.')
+            return False
+        self.send_to_service('/sync', 1)
 
     # ------------------------------------------------------------ UI actions
     def paste_from_clipboard(self, instance):
@@ -593,20 +600,17 @@ class AviroApp(App):
         self.progress_bar.value = 0
         self.set_busy(True)
 
-        if self.service_ready:
-            self.set_status('Starting download...')
-            self.send_to_service(b'/download', json.dumps(job))
-        else:
-            # تشغيل الخدمة أولاً، وسيُرسل العمل عند وصول /ready
-            self.set_status('Starting background service...')
-            self.pending_job = job
-            try:
-                self.start_service()
-            except Exception as e:
-                self.pending_job = None
-                self.finish_error(f'Could not start service: {e}')
-                return
-            self._ready_event = Clock.schedule_once(self._on_ready_timeout, 25)
+        self.set_status('Starting background service...')
+        self.pending_job = job
+        try:
+            self.start_service()
+        except Exception as e:
+            self.pending_job = None
+            self.finish_error(f'Could not start service: {e}')
+            return
+        self._ready_deadline = time.monotonic() + 30
+        self._ready_event = Clock.schedule_interval(self._poll_service, 0.5)
+        self.send_to_service('/sync', 1)
 
     def cancel_download(self):
         self._cancelling = True
@@ -620,7 +624,7 @@ class AviroApp(App):
                 self._ready_event = None
             self.finish_cancelled()
         else:
-            self.send_to_service(b'/cancel', 1)
+            self.send_to_service('/cancel', 1)
 
     # ------------------------------------------------------------ UI state
     def set_busy(self, busy):
@@ -633,21 +637,18 @@ class AviroApp(App):
         self.status_label.text = text
 
     def finish_success(self):
-        self.service_ready = False  # الخدمة تُغلق نفسها بعد الانتهاء
         self._cancelling = False
         self.progress_bar.value = 100
         self.set_status('Download complete! Saved in Downloads folder.')
         self.set_busy(False)
 
     def finish_cancelled(self):
-        self.service_ready = False
         self._cancelling = False
         self.progress_bar.value = 0
         self.set_status('Download cancelled.')
         self.set_busy(False)
 
     def finish_error(self, err):
-        self.service_ready = False
         self._cancelling = False
         self.set_status(f'Failed:\n{err}')
         self.set_busy(False)
