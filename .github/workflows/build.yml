@@ -72,6 +72,23 @@ jobs:
           ls -la "$sdk" "$sdk/tools/bin"
           "$sdk/tools/bin/sdkmanager" --sdk_root="$sdk" --version
 
+          # تشخيص: ماذا يرى Buildozer في مخرجات --list؟
+          "$sdk/tools/bin/sdkmanager" --sdk_root="$sdk" --list 2>&1 | grep -i "build-tools" | head -5 || true
+
+          # ترقيع Buildozer: إذا كانت قائمة build-tools فارغة (تغيّر تنسيق --list)
+          # نستخدم النسخة المثبّتة أصلاً بدل أن ينهار بـ IndexError.
+          python - <<'PY'
+          import pathlib, buildozer.targets.android as m
+          p = pathlib.Path(m.__file__)
+          t = p.read_text()
+          old = "latest_v_build_tools = sorted(available_v_build_tools)[-1]"
+          new = ("latest_v_build_tools = sorted(available_v_build_tools)[-1] "
+                 "if available_v_build_tools else installed_v_build_tools")
+          assert old in t, "patch target not found in buildozer"
+          p.write_text(t.replace(old, new))
+          print("Patched", p)
+          PY
+
           sed -i "/^android.accept_sdk_license =/a android.sdk_path = $sdk\nandroid.skip_update = True" buildozer.spec
           echo "AVIRO_BUILD_TOOLS=$sdk/build-tools/34.0.0" >> "$GITHUB_ENV"
 
