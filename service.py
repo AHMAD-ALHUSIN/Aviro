@@ -2,6 +2,7 @@ import os
 import json
 import time
 import copy
+import shutil
 import threading
 import concurrent.futures
 
@@ -15,9 +16,14 @@ try:
 except Exception:
     pass
 
+try:
+    from build_info import IPC_PORT_OFFSET
+except ImportError:
+    IPC_PORT_OFFSET = 0
+
 HOST = '127.0.0.1'
-SERVICE_PORT = 3001
-APP_PORT = 3002
+SERVICE_PORT = 3001 + IPC_PORT_OFFSET
+APP_PORT = 3002 + IPC_PORT_OFFSET
 IDLE_TIMEOUT = 60
 
 # نهاية شريط التحميل عندما يلزم دمج (الباقي للدمج)
@@ -32,7 +38,6 @@ MIN_FREE_INTERNAL = 1024 * 1024 * 1024
 
 PythonService = autoclass('org.kivy.android.PythonService')
 Environment = autoclass('android.os.Environment')
-MediaScannerConnection = autoclass('android.media.MediaScannerConnection')
 service = PythonService.mService
 
 try:
@@ -53,7 +58,6 @@ state = {
     'percent': 0.0,
     'text': '',
     'last_activity': time.time(),
-    'stop_at': 0,
     'merger': None,
 }
 
@@ -94,7 +98,7 @@ def send(path, *args):
 def report(percent, text):
     state['percent'] = float(percent)
     state['text'] = text
-    send(b'/progress', float(percent), text)
+    send('/progress', float(percent), text)
 
 
 def is_cancelled():
@@ -117,16 +121,6 @@ def fmt_speed(bps):
             return f'{bps:.0f} {unit}'
         bps /= 1024
     return f'{bps:.1f} GB/s'
-
-
-def get_save_dir():
-    try:
-        d = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
-        if d is not None:
-            return d.getAbsolutePath()
-    except Exception:
-        pass
-    return '/storage/emulated/0/Download'
 
 
 def free_bytes(path):
@@ -209,11 +203,37 @@ def remove_quiet(*paths):
             pass
 
 
-def scan_file(path):
+def publish_download(path):
+    downloads = autoclass('android.provider.MediaStore$Downloads')
+    values = autoclass('android.content.ContentValues')()
+    values.put('_display_name', os.path.basename(path))
+    values.put('mime_type', 'audio/mp4' if path.endswith('.m4a') else 'video/mp4')
+    values.put('relative_path', Environment.DIRECTORY_DOWNLOADS)
+    integer = autoclass('java.lang.Integer')
+    values.put('is_pending', integer(1))
+    resolver = service.getContentResolver()
+    uri = resolver.insert(downloads.EXTERNAL_CONTENT_URI, values)
+    if uri is None:
+        raise IOError('Could not create a file in Downloads.')
     try:
-        MediaScannerConnection.scanFile(service, [path], None, None)
+        descriptor = resolver.openFileDescriptor(uri, 'w')
+        if descriptor is None:
+            raise IOError('Could not open the new download.')
+        try:
+            with open(path, 'rb') as source, os.fdopen(os.dup(descriptor.getFd()), 'wb') as target:
+                shutil.copyfileobj(source, target, 1024 * 1024)
+        finally:
+            descriptor.close()
+        if is_cancelled():
+            raise JobCancelled()
+        values.clear()
+        values.put('is_pending', integer(0))
+        if resolver.update(uri, values, None, None) != 1:
+            raise IOError('Could not publish the download.')
+        return uri.toString()
     except Exception:
-        pass
+        resolver.delete(uri, None, None)
+        raise
 
 
 # ------------------------------------------------------------------ progress
@@ -398,7 +418,6 @@ def run_merge(video_tmp, audio_tmp, final_path):
 def run_job(job):
     final_path = None
     tmp_files = []
-    success = False
 
     try:
         url = job['url']
@@ -409,7 +428,7 @@ def run_job(job):
         if video_id is None and audio_id is None:
             raise RuntimeError('No format selected.')
 
-        save_dir = get_save_dir()
+        save_dir = get_temp_dir()
         os.makedirs(save_dir, exist_ok=True)
         report(0, 'Starting...')
 
@@ -468,27 +487,25 @@ def run_job(job):
         if not os.path.exists(final_path) or os.path.getsize(final_path) == 0:
             raise RuntimeError('Output file is missing or empty.')
 
-        scan_file(final_path)
-        success = True
+        saved_path = publish_download(final_path)
         report(100, 'Done')
-        send(b'/done', final_path)
+        send('/done', saved_path)
 
     except Exception as e:
         if state['user_cancel'] or is_cancel_exc(e):
-            send(b'/cancelled', 1)
+            send('/cancelled', 1)
         else:
-            send(b'/error', str(e) or type(e).__name__)
+            send('/error', str(e) or type(e).__name__)
 
     finally:
         remove_quiet(*tmp_files)
-        if not success and final_path:
+        if final_path:
             remove_quiet(final_path, final_path + '.part')
         state['busy'] = False
         state['user_cancel'] = False
         state['abort'] = False
         state['merger'] = None
         state['last_activity'] = time.time()
-        state['stop_at'] = time.time() + 2
         safe_detach()
 
 
@@ -498,19 +515,18 @@ def on_download(payload):
     try:
         job = json.loads(payload)
     except Exception as e:
-        send(b'/error', f'Bad job data: {e}')
+        send('/error', f'Bad job data: {e}')
         return
 
     with job_lock:
         if state['busy']:
-            send(b'/error', 'A download is already running.')
+            send('/error', 'A download is already running.')
             return
         state['busy'] = True
         state['user_cancel'] = False
         state['abort'] = False
         state['percent'] = 0.0
         state['text'] = ''
-        state['stop_at'] = 0
 
     threading.Thread(target=run_job, args=(job,), daemon=True).start()
 
@@ -529,8 +545,8 @@ def on_cancel(*_):
 
 def on_sync(*_):
     state['last_activity'] = time.time()
-    send(b'/ready', 1)
-    send(b'/state', 1 if state['busy'] else 0, float(state['percent']), state['text'])
+    send('/ready', 1)
+    send('/state', 1 if state['busy'] else 0, float(state['percent']), state['text'])
 
 
 def stop_service():
@@ -545,18 +561,15 @@ cleanup_stale()
 
 server = OSCThreadServer(encoding='utf8')
 server.listen(HOST, port=SERVICE_PORT, default=True)
-server.bind(b'/download', on_download)
-server.bind(b'/cancel', on_cancel)
-server.bind(b'/sync', on_sync)
+server.bind('/download', on_download)
+server.bind('/cancel', on_cancel)
+server.bind('/sync', on_sync)
 
-send(b'/ready', 1)
+send('/ready', 1)
 
 while True:
     time.sleep(0.5)
     now = time.time()
-    if state['stop_at'] and now >= state['stop_at'] and not state['busy']:
-        stop_service()
-        state['stop_at'] = 0
-    elif not state['busy'] and now - state['last_activity'] > IDLE_TIMEOUT:
+    if not state['busy'] and now - state['last_activity'] > IDLE_TIMEOUT:
         stop_service()
         state['last_activity'] = now
